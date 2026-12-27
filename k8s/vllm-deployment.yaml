@@ -1,0 +1,86 @@
+# Example vLLM server used for the runs: one GPU, one model, OpenAI-compatible API on port 8000.
+# Edit the places marked EDIT, then:
+#   kubectl apply -n <your-namespace> -f k8s/vllm-deployment.yaml
+# (On OpenShift, use "oc" instead of "kubectl".)
+# Each run changes ONE thing: the GPU type (nodeSelector) or the two FP8 lines in args.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  labels:
+    app: vllm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm
+  strategy:
+    type: Recreate                       # one GPU: stop the old pod before the new one starts
+  template:
+    metadata:
+      labels:
+        app: vllm
+    spec:
+      # EDIT: pick the GPU type. List the values on your cluster with:
+      #   kubectl get nodes -L nvidia.com/gpu.product
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3    # for the L40S runs, for example: NVIDIA-L40S
+      # EDIT (optional): add your registry pull secret if the image is in a private registry
+      # imagePullSecrets:
+      # - name: my-registry-secret
+      containers:
+      - name: vllm
+        image: vllm/vllm-openai:v0.8.5   # EDIT: same image and version as the test pod
+        args:
+        - --model=/models/Mistral-7B-Instruct-v0.3    # EDIT: model folder on the volume
+        - --served-model-name=mistral-7b
+        - --max-model-len=8192
+        - --gpu-memory-utilization=0.90
+        - --max-num-seqs=256
+        # Runs R1 and R4: FP8 weights. vLLM converts the BF16 model while loading; no new download.
+        # - --quantization=fp8
+        # Runs R2 and R5: also an FP8 KV cache (add both lines).
+        # - --kv-cache-dtype=fp8
+        env:
+        - name: HOME
+          value: /tmp                    # writable home, also needed on OpenShift (random user ID)
+        - name: HF_HUB_OFFLINE
+          value: "1"                     # load the model from the volume only
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: "4"
+            memory: 16Gi
+            nvidia.com/gpu: "1"
+          limits:
+            memory: 32Gi
+            nvidia.com/gpu: "1"          # always set this: without it the pod can see every GPU on the node
+        volumeMounts:
+        - name: models
+          mountPath: /models
+          readOnly: true
+      volumes:
+      - name: models
+        persistentVolumeClaim:
+          claimName: model-pvc           # EDIT: the volume that holds your model files
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm
+  labels:
+    app: vllm
+spec:
+  selector:
+    app: vllm
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
